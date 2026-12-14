@@ -1,0 +1,95 @@
+{
+  "schema_version": "1.0.0",
+  "repository": "living-context-steward",
+  "model": "split-by-file-function",
+  "licenses": {
+    "code_and_skill": "AGPL-3.0-only",
+    "documentation_and_templates": "CC-BY-SA-4.0"
+  },
+  "files": [
+    {
+      "path": ".gitignore",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "DEPLOYMENT.md",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "path": "LICENSE.md",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "path": "LICENSES/AGPL-3.0-only.txt",
+      "license": "VERBATIM-LICENSE-TEXT"
+    },
+    {
+      "path": "LICENSES/CC-BY-SA-4.0.txt",
+      "license": "VERBATIM-LICENSE-TEXT"
+    },
+    {
+      "path": "README.md",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "path": "instructions/copilot_basic_instructions.txt",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "license-map.json",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "path": "qa/build_release.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "qa/tests/test_copilot_portability.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "qa/tests/test_guard_engine.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "qa/tests/test_security_invariants.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/SKILL.md",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/references/01-shift-start-recovery.md",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/references/02-productive-friction.md",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/references/03-shift-close-ratchet.md",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/references/04-template-starter.md",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill/living-context-steward/scripts/living_context_guard.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill_zips/SHA256SUMS.txt",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "skill_zips/living-context-steward-0.1.0-copilot.zip",
+      "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "templates/LIVING_CONTEXT.md",
+      "license": "CC-BY-SA-4.0"
+    }
+  ]
+}

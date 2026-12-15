@@ -1,1 +1,1 @@
-bb290d8be333fb5c2f9af44df622a58e21ed649682df2fece5379eda18107fef  living-context-steward-0.1.0-copilot.zip
+ea48de534c2d1847a8f0529328442e33bad89494f16d58fdf9c6cce80861945f  living-context-steward-0.2.0-copilot.zip

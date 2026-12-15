@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Copilot Basic portability, budget, AST stdlib-only, and ZIP relocation tests."""
+"""Copilot 365 portability, budget, AST stdlib-only, and ZIP relocation tests."""
 
 from __future__ import annotations
 
@@ -31,12 +31,14 @@ class TestCopilotPortability(unittest.TestCase):
             f"Thin Router Instructions exceeded 1,500 chars ({len(text)} chars).",
         )
         self.assertIn("living-context-steward", text)
+        self.assertIn("LIVING_CONTEXT.docx", text)
         self.assertIn("1. GUIDES", text)
 
     def test_skill_md_frontmatter_and_budget(self) -> None:
         skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---\n"))
         self.assertIn("name: living-context-steward", skill_md)
+        self.assertIn("LIVING_CONTEXT.docx", skill_md)
         self.assertIn("description:", skill_md)
         self.assertLess(len(skill_md), 20000)
         refs = sorted((SKILL_DIR / "references").glob("*.md"))
@@ -58,8 +60,9 @@ class TestCopilotPortability(unittest.TestCase):
         non_stdlib = sorted(m for m in imported if m not in stdlib)
         self.assertEqual(non_stdlib, [], f"Non-stdlib imports detected: {non_stdlib}")
 
-    def test_built_zip_hygiene_and_isolated_relocation_execution(self) -> None:
+    def test_built_zip_hygiene_and_isolated_docx_relocation_execution(self) -> None:
         manifest = build_release.build_zip(REPO_ROOT)
+        self.assertEqual(manifest["version"], "0.2.0")
         zip_path = REPO_ROOT / str(manifest["zip_path"])
         self.assertTrue(zip_path.is_file())
 
@@ -78,7 +81,7 @@ class TestCopilotPortability(unittest.TestCase):
                 extract_dir = Path(tmp) / "extracted"
                 zf.extractall(extract_dir)
                 relocated_script = extract_dir / "scripts" / "living_context_guard.py"
-                out_md = Path(tmp) / "LIVING_CONTEXT.md"
+                out_docx = Path(tmp) / "LIVING_CONTEXT.docx"
                 proc = subprocess.run(
                     [
                         sys.executable,
@@ -88,11 +91,11 @@ class TestCopilotPortability(unittest.TestCase):
                         "--owner",
                         "Relocation Test",
                         "--domain",
-                        "Copilot Sandbox",
+                        "Copilot 365 Sandbox",
                         "--today",
-                        "2026-12-14",
+                        "2026-12-15",
                         "--out",
-                        str(out_md),
+                        str(out_docx),
                     ],
                     capture_output=True,
                     text=True,
@@ -100,7 +103,8 @@ class TestCopilotPortability(unittest.TestCase):
                 )
                 payload = json.loads(proc.stdout)
                 self.assertEqual(payload["status"], "INITIALIZED")
-                self.assertTrue(out_md.is_file())
+                self.assertEqual(payload["output_format"], "docx")
+                self.assertTrue(out_docx.is_file())
 
 
 if __name__ == "__main__":

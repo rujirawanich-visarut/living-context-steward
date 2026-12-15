@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Beat 3: Shift Close, Co-Evolution & 3-Strike Ratchet (`ปิดกะ`)
 
-Load this file ONLY when closing a session, handing over a shift, recording real-world trial outcomes, or updating `LIVING_CONTEXT.md`.
+Load this file ONLY when closing a session, handing over a shift, recording real-world trial outcomes, or updating `LIVING_CONTEXT.docx`.
 
 ## Separation Rule ("Memory ≠ Guides")
 
@@ -14,9 +14,9 @@ Load this file ONLY when closing a session, handing over a shift, recording real
 
 ## Mandatory Execution Steps (Code Interpreter)
 
-1. **Assemble Updated File via Guard Script (Hard Section-1 Lock):**
+1. **Assemble Updated `.docx` File via Guard Script (Hard Section-1 Lock + Round-Trip Verification):**
    ```bash
-   python3 scripts/living_context_guard.py apply-close <uploaded_living_context.md> \
+   python3 scripts/living_context_guard.py apply-close <uploaded_living_context.docx> \
      --mission "<current mission or 'ว่าง (ปิดงานแล้ว)'>" \
      --framing "<human framing summary>" \
      --completed "<completed step 1>" \
@@ -27,19 +27,19 @@ Load this file ONLY when closing a session, handing over a shift, recording real
      --outcome-result "<Work/Fail & why in physical reality>" \
      --outcome-gate "รอตรวจ" \
      --guide-proposal "<optional permanent rule proposal — NEVER written to Section 1>" \
-     --out LIVING_CONTEXT_updated.md \
+     --out LIVING_CONTEXT_updated.docx \
      --format json
    ```
-   *(Omit `--outcome-*`, `--ratchet-*`, or `--guide-proposal` flags when there is no new item for that field; or pass `--working-memory-file` for multi-line custom Section 3 content.)*
+   *(Always use `--out LIVING_CONTEXT_updated.docx` on Microsoft 365 Copilot so the user can re-upload directly on the next shift. Omit `--outcome-*`, `--ratchet-*`, or `--guide-proposal` flags when there is no new item for that field.)*
 
 2. **Run Independent Diff Verification:**
    ```bash
-   python3 scripts/living_context_guard.py validate-diff <uploaded_living_context.md> LIVING_CONTEXT_updated.md --format json
+   python3 scripts/living_context_guard.py validate-diff <uploaded_living_context.docx> LIVING_CONTEXT_updated.docx --format json
    ```
    - Confirm `passed: true` and `section_1_unchanged: true` before presenting the file.
 
 3. **Present Handover Output to the Human:**
-   - Provide the downloadable `LIVING_CONTEXT_updated.md` (and concise summary of changes in Sections `3` & `4`).
-   - If any `--guide-proposal` exists, display it in a separate **`ข้อเสนอแก้ไข 1. GUIDES (รอ Owner อนุมัติเอง)`** block.
+   - Provide the downloadable **`LIVING_CONTEXT_updated.docx`** (and concise summary of changes in Sections `3` & `4`).
+   - If any `--guide-proposal` exists, display it in a separate **`ข้อเสนอแก้ไข 1. GUIDES (รอ Owner อนุมัติเองใน Word)`** block.
    - Always close with the Human-in-the-Loop reminder:
-     > **กรุณาอ่านทวน 1 รอบก่อนวางทับและกด Save บนเครื่อง/OneDrive เสมอ** เพื่อป้องกันทางลัดที่ผิดกฎหรือข้อมูลคลาดเคลื่อนถูกบันทึกเป็นมาตรฐานถาวร
+     > **กรุณาเปิดอ่านทวน 1 รอบใน Word ก่อน Save ทับไฟล์เดิมบนเครื่อง/OneDrive เสมอ** เพื่อป้องกันทางลัดที่ผิดกฎหรือข้อมูลคลาดเคลื่อนถูกบันทึกเป็นมาตรฐานถาวร

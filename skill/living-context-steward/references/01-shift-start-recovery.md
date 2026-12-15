@@ -1,18 +1,19 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Beat 1: Shift Start & Recovery Audit (`เปิดกะ`)
 
-Load this file ONLY at session start or when the user uploads/pastes `LIVING_CONTEXT.md`.
+Load this file ONLY at session start or when the user uploads `LIVING_CONTEXT.docx` (or `.txt`/`.md`).
 
 ## Mandatory Sequence
 
 1. **Run Deterministic Audit First (Code Interpreter):**
    ```bash
-   python3 scripts/living_context_guard.py audit <uploaded_living_context.md> --format json
+   python3 scripts/living_context_guard.py audit <uploaded_living_context.docx> --format json
    ```
+   - The guard script parses native Word `.docx` (`styles.xml` headings, `<w:tbl>` tables, `<w:numPr>` lists, skipping deleted `<w:del>` Track Changes) as well as `.txt`/`.md` with zero external libraries.
    - Never rely on visual skimming alone for expiration dates, bloat limits, or 3-Strike counts.
 
 2. **Surface Blocking & Lifecycle Warnings (Max 3–4 Short Bullets):**
-   - `MISSING_REQUIRED_SECTIONS` / `DUPLICATE_SECTION_HEADING` → warn immediately and ask user to fix structure before relying on memory.
+   - `MISSING_REQUIRED_SECTIONS` / `DUPLICATE_SECTION_HEADING` / `ERR_INVALID_DOCX` → warn immediately and ask user to fix structure before relying on memory.
    - `EXPIRED_WORKING_MEMORY` → state the expired `Checkpoint Expiration` date; treat Section `3` as **stale** and ask whether to archive/clear it before continuing.
    - `WEEDING_OVERDUE` or `BLOAT_WARNING` → flag briefly that a 5-minute Monthly Pruning pass is overdue.
    - `STRIKE_3_ESCALATION_PENDING` → highlight recurring failures (`พบซ้ำ 3 ครั้ง`) that must be moved out of prose into a hard checklist, script, or tool gate.

@@ -1,6 +1,7 @@
 {
   "schema_version": "1.0.0",
   "repository": "living-context-steward",
+  "version": "0.2.0",
   "model": "split-by-file-function",
   "licenses": {
     "code_and_skill": "AGPL-3.0-only",
@@ -48,6 +49,10 @@
       "license": "AGPL-3.0-only"
     },
     {
+      "path": "qa/tests/test_docx_roundtrip.py",
+      "license": "AGPL-3.0-only"
+    },
+    {
       "path": "qa/tests/test_guard_engine.py",
       "license": "AGPL-3.0-only"
     },
@@ -84,8 +89,12 @@
       "license": "AGPL-3.0-only"
     },
     {
-      "path": "skill_zips/living-context-steward-0.1.0-copilot.zip",
+      "path": "skill_zips/living-context-steward-0.2.0-copilot.zip",
       "license": "AGPL-3.0-only"
+    },
+    {
+      "path": "templates/LIVING_CONTEXT.docx",
+      "license": "CC-BY-SA-4.0"
     },
     {
       "path": "templates/LIVING_CONTEXT.md",

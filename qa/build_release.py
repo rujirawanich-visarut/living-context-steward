@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Build clean, reproducible Copilot Basic runtime Skill ZIP for living-context-steward."""
+"""Build clean, reproducible Copilot 365 runtime Skill ZIP for living-context-steward."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sys
 import zipfile
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SKILL_NAME = "living-context-steward"
 ZIP_FILENAME = f"{SKILL_NAME}-{VERSION}-copilot.zip"
-FIXED_ZIP_TIME = (2026, 12, 14, 0, 0, 0)
+FIXED_ZIP_TIME = (2026, 12, 15, 0, 0, 0)
 
 ALLOWED_TOP_FILES = {"SKILL.md"}
 ALLOWED_SUBDIRS = {"references", "scripts"}
@@ -47,6 +46,11 @@ def build_zip(repo_root: Path) -> dict[str, object]:
     out_dir.mkdir(parents=True, exist_ok=True)
     zip_path = out_dir / ZIP_FILENAME
 
+    # Remove stale older version zips so only current release bundle sits in skill_zips/
+    for old_zip in out_dir.glob(f"{SKILL_NAME}-*-copilot.zip"):
+        if old_zip.name != ZIP_FILENAME:
+            old_zip.unlink()
+
     files = collect_skill_files(skill_dir)
     if not any(p.relative_to(skill_dir).as_posix() == "SKILL.md" for p in files):
         raise RuntimeError("SKILL.md missing from skill root.")
@@ -67,6 +71,7 @@ def build_zip(repo_root: Path) -> dict[str, object]:
     sums_path.write_text(f"{zip_sha256}  {ZIP_FILENAME}\n", encoding="utf-8")
 
     return {
+        "version": VERSION,
         "zip_path": str(zip_path.relative_to(repo_root)),
         "sha256": zip_sha256,
         "byte_size": zip_path.stat().st_size,

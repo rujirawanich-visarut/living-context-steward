@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Deterministic Tier-B Guard for LIVING_CONTEXT.md (100% Python 3.11+ stdlib).
+"""Deterministic Tier-B Guard for LIVING_CONTEXT (.docx / .txt / .md) — 100% Python 3.11+ stdlib.
 
 Provides:
 - audit: Verify structure, Section-1 SHA-256 lock hash, expiry, weeding, bloat,
   superseded documents, placeholders, and pending 3-Strike Ratchet escalations.
-- apply-close: Assemble an updated LIVING_CONTEXT.md modifying ONLY Sections 3
-  and 4 while enforcing a byte-for-byte SHA-256 lock on Section 1 GUIDES and
-  rejecting smuggled section headers.
+- apply-close: Assemble an updated LIVING_CONTEXT (.docx/.txt/.md) modifying
+  ONLY Sections 3 and 4 while enforcing a SHA-256 lock on Section 1 GUIDES
+  (verified via full round-trip read for .docx) and rejecting smuggled headers.
 - validate-diff: Independently verify that an updated file preserves Section 1
   unchanged, retains all 5 required sections, and has a valid expiry date.
-- init: Generate a clean starter LIVING_CONTEXT.md with valid lifecycle dates.
+- init: Generate a clean starter LIVING_CONTEXT (.docx/.txt/.md) with valid dates.
+- convert: Convert a LIVING_CONTEXT file cleanly between .md/.txt and .docx.
 """
 
 from __future__ import annotations
@@ -18,21 +19,35 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "2.0.0"
 REQUIRED_SECTIONS = ("0", "1", "2", "3", "4")
+MAX_DOCX_XML_BYTES = 5 * 1024 * 1024  # 5 MB safety cap against ZIP bombs
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+W_TAG = f"{{{W_NS}}}"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+DOCX_FIXED_TIME = (2026, 12, 15, 0, 0, 0)
 
 HEADING_RE = re.compile(r"^##\s+([0-4])\.(.*)$")
 ANY_TOP_SECTION_RE = re.compile(r"^\s*##\s+(\d+)\.")
 DOC_TITLE_RE = re.compile(r"^\s*#\s+LIVING_CONTEXT", re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-PLACEHOLDER_RE = re.compile(r"\[(?:ระบุ[^\]]*|YYYY-MM-DD|เช่น[^\]]*|รอตรวจ[^\]]*|เวิร์ก[^\]]*|\.\.\.)\]")
+PLACEHOLDER_RE = re.compile(
+    r"\[(?:ระบุ[^\]]*|YYYY-MM-DD|เช่น[^\]]*|รอตรวจ[^\]]*|เวิร์ก[^\]]*|\.\.\.)\]"
+)
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+MD_INLINE_TOKEN_RE = re.compile(r"(\*\*[^*\n]+?\*\*|`[^`\n]+?`)")
 
 
 class GuardError(Exception):
@@ -68,6 +83,693 @@ def _normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _canonicalize_for_hash(text: str) -> str:
+    """Normalize benign blank-line/divider drift so Section 1 hash is stable across .md <-> .docx saves."""
+    norm = _normalize_newlines(text).replace("\u00a0", " ")
+    cleaned_lines: list[str] = []
+    for line in norm.splitlines():
+        stripped = line.rstrip()
+        if not stripped or stripped.strip() == "---":
+            continue
+        cleaned_lines.append(stripped)
+    return "\n".join(cleaned_lines)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(_canonicalize_for_hash(text).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib .docx Reader & Writer (zipfile + xml.etree.ElementTree)
+# ---------------------------------------------------------------------------
+
+
+def is_docx_bytes(data: bytes) -> bool:
+    if len(data) < 4 or not data.startswith(b"PK\x03\x04"):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            return "word/document.xml" in zf.namelist()
+    except zipfile.BadZipFile:
+        return False
+
+
+def _read_zip_xml_bounded(zf: zipfile.ZipFile, member: str) -> ET.Element:
+    try:
+        info = zf.getinfo(member)
+    except KeyError as exc:
+        raise GuardError("ERR_INVALID_DOCX", f"Missing required OOXML member '{member}'.") from exc
+    if info.file_size > MAX_DOCX_XML_BYTES:
+        raise GuardError(
+            "ERR_INVALID_DOCX",
+            f"OOXML member '{member}' exceeds {MAX_DOCX_XML_BYTES} byte safety cap ({info.file_size} bytes).",
+        )
+    raw = zf.read(info)
+    if len(raw) > MAX_DOCX_XML_BYTES:
+        raise GuardError(
+            "ERR_INVALID_DOCX",
+            f"Decompressed OOXML member '{member}' exceeds {MAX_DOCX_XML_BYTES} byte safety cap.",
+        )
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise GuardError("ERR_INVALID_DOCX", f"Malformed XML in '{member}': {exc}") from exc
+
+
+def _parse_heading_level_from_name(name: str) -> int | None:
+    cleaned = name.strip().lower()
+    if cleaned == "title":
+        return 1
+    m = re.match(r"^heading\s*([1-6])$", cleaned)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _build_style_heading_map(zf: zipfile.ZipFile) -> dict[str, int]:
+    """Map Word styleId -> heading level (1..6) via styles.xml outlineLvl, name, and basedOn."""
+    if "word/styles.xml" not in zf.namelist():
+        return {}
+    root = _read_zip_xml_bounded(zf, "word/styles.xml")
+    direct_level: dict[str, int] = {}
+    based_on: dict[str, str] = {}
+
+    for style in root.findall(f"{W_TAG}style"):
+        style_id = style.attrib.get(f"{W_TAG}styleId")
+        if not style_id:
+            continue
+
+        # Check explicit outlineLvl inside pPr
+        ppr = style.find(f"{W_TAG}pPr")
+        if ppr is not None:
+            ol = ppr.find(f"{W_TAG}outlineLvl")
+            if ol is not None:
+                val = ol.attrib.get(f"{W_TAG}val")
+                if val is not None and val.isdigit():
+                    lvl = int(val) + 1
+                    if 1 <= lvl <= 6:
+                        direct_level[style_id] = lvl
+
+        if style_id not in direct_level:
+            name_el = style.find(f"{W_TAG}name")
+            if name_el is not None:
+                lvl = _parse_heading_level_from_name(name_el.attrib.get(f"{W_TAG}val", ""))
+                if lvl is not None:
+                    direct_level[style_id] = lvl
+
+        if style_id not in direct_level:
+            lvl = _parse_heading_level_from_name(style_id)
+            if lvl is not None:
+                direct_level[style_id] = lvl
+
+        bo_el = style.find(f"{W_TAG}basedOn")
+        if bo_el is not None:
+            parent_id = bo_el.attrib.get(f"{W_TAG}val")
+            if parent_id:
+                based_on[style_id] = parent_id
+
+    resolved: dict[str, int] = dict(direct_level)
+    for style_id in list(based_on.keys()):
+        if style_id in resolved:
+            continue
+        cur = style_id
+        seen: set[str] = set()
+        while cur in based_on and cur not in seen:
+            seen.add(cur)
+            cur = based_on[cur]
+            if cur in direct_level:
+                resolved[style_id] = direct_level[cur]
+                break
+    return resolved
+
+
+def _is_run_bold(run_el: ET.Element) -> bool:
+    rpr = run_el.find(f"{W_TAG}rPr")
+    if rpr is None:
+        return False
+    b_el = rpr.find(f"{W_TAG}b")
+    if b_el is None:
+        return False
+    val = b_el.attrib.get(f"{W_TAG}val", "true").strip().lower()
+    return val not in {"0", "false", "off", "none"}
+
+
+def _is_run_code(run_el: ET.Element) -> bool:
+    rpr = run_el.find(f"{W_TAG}rPr")
+    if rpr is None:
+        return False
+    rfonts = rpr.find(f"{W_TAG}rFonts")
+    if rfonts is None:
+        return False
+    for attr in (f"{W_TAG}ascii", f"{W_TAG}hAnsi", f"{W_TAG}cs"):
+        font = rfonts.attrib.get(attr, "").lower()
+        if any(mono in font for mono in ("consolas", "courier", "mono")):
+            return True
+    return False
+
+
+def _collect_paragraph_segments(elem: ET.Element) -> list[tuple[str, bool, bool]]:
+    """Collect (text, is_bold, is_code) segments from a paragraph while skipping <w:del>."""
+    segments: list[tuple[str, bool, bool]] = []
+
+    def walk(node: ET.Element) -> None:
+        tag = node.tag
+        # Skip deleted Track Changes text, field instructions, and paragraph properties
+        if tag in {
+            f"{W_TAG}del",
+            f"{W_TAG}delText",
+            f"{W_TAG}instrText",
+            f"{W_TAG}fldChar",
+            f"{W_TAG}pPr",
+            f"{W_TAG}bookmarkStart",
+            f"{W_TAG}bookmarkEnd",
+            f"{W_TAG}commentRangeStart",
+            f"{W_TAG}commentRangeEnd",
+            f"{W_TAG}proofErr",
+        }:
+            return
+        if tag == f"{W_TAG}r":
+            bold = _is_run_bold(node)
+            code = _is_run_code(node)
+            buf: list[str] = []
+            for child in node:
+                ctag = child.tag
+                if ctag == f"{W_TAG}t":
+                    if child.text:
+                        buf.append(child.text)
+                elif ctag == f"{W_TAG}tab":
+                    buf.append("\t")
+                elif ctag in {f"{W_TAG}br", f"{W_TAG}cr"}:
+                    buf.append("\n")
+                elif ctag == f"{W_TAG}noBreakHyphen":
+                    buf.append("-")
+            if buf:
+                segments.append(("".join(buf), bold, code))
+            return
+        for child in node:
+            walk(child)
+
+    walk(elem)
+    return segments
+
+
+def _render_segments_to_text(segments: list[tuple[str, bool, bool]], preserve_inline_md: bool) -> str:
+    if not segments:
+        return ""
+    if not preserve_inline_md:
+        raw = "".join(text for text, _, _ in segments)
+        return raw.replace("\u00a0", " ")
+
+    # Merge adjacent runs sharing identical (bold, code) style to survive Word run splitting
+    merged: list[tuple[str, bool, bool]] = []
+    for text, bold, code in segments:
+        clean = text.replace("\u00a0", " ")
+        if not clean:
+            continue
+        if merged and merged[-1][1] == bold and merged[-1][2] == code:
+            merged[-1] = (merged[-1][0] + clean, bold, code)
+        else:
+            merged.append((clean, bold, code))
+
+    out: list[str] = []
+    for text, bold, code in merged:
+        if not text.strip():
+            out.append(text)
+            continue
+        lead_ws = text[: len(text) - len(text.lstrip())]
+        trail_ws = text[len(text.rstrip()) :]
+        core = text.strip()
+        if code and "`" not in core:
+            out.append(f"{lead_ws}`{core}`{trail_ws}")
+        elif bold and "**" not in core and "\n" not in core:
+            out.append(f"{lead_ws}**{core}**{trail_ws}")
+        else:
+            out.append(text)
+    return "".join(out)
+
+
+def _normalize_checkbox_glyphs(text: str) -> str:
+    text = re.sub(r"^[☑✓✔]\s*", "[x] ", text)
+    text = re.sub(r"^[☐□]\s*", "[ ] ", text)
+    text = re.sub(r"^([-*]\s+)[☑✓✔]\s*", r"\1[x] ", text)
+    text = re.sub(r"^([-*]\s+)[☐□]\s*", r"\1[ ] ", text)
+    return text
+
+
+def _paragraph_heading_level(p_el: ET.Element, style_map: dict[str, int]) -> int | None:
+    ppr = p_el.find(f"{W_TAG}pPr")
+    if ppr is None:
+        return None
+    ol = ppr.find(f"{W_TAG}outlineLvl")
+    if ol is not None:
+        val = ol.attrib.get(f"{W_TAG}val")
+        if val is not None and val.isdigit():
+            lvl = int(val) + 1
+            if 1 <= lvl <= 6:
+                return lvl
+    pstyle = ppr.find(f"{W_TAG}pStyle")
+    if pstyle is not None:
+        sid = pstyle.attrib.get(f"{W_TAG}val", "")
+        if sid in style_map:
+            return style_map[sid]
+        lvl = _parse_heading_level_from_name(sid)
+        if lvl is not None:
+            return lvl
+    return None
+
+
+def _paragraph_list_level(p_el: ET.Element) -> int | None:
+    ppr = p_el.find(f"{W_TAG}pPr")
+    if ppr is None:
+        return None
+    numpr = ppr.find(f"{W_TAG}numPr")
+    if numpr is None:
+        return None
+    ilvl = numpr.find(f"{W_TAG}ilvl")
+    if ilvl is not None and ilvl.attrib.get(f"{W_TAG}val", "").isdigit():
+        return int(ilvl.attrib[f"{W_TAG}val"])
+    return 0
+
+
+def _extract_table_markdown(tbl_el: ET.Element) -> list[str]:
+    rows: list[list[str]] = []
+    for tr in tbl_el.findall(f"{W_TAG}tr"):
+        cells: list[str] = []
+        for tc in tr.findall(f"{W_TAG}tc"):
+            p_texts: list[str] = []
+            for p in tc.findall(f"{W_TAG}p"):
+                segs = _collect_paragraph_segments(p)
+                t = _render_segments_to_text(segs, preserve_inline_md=True).strip()
+                if t:
+                    p_texts.append(t)
+            joined = " ".join(p_texts).replace("\n", " ").strip()
+            cells.append(joined.replace("|", "\\|"))
+        if cells:
+            rows.append(cells)
+
+    if not rows:
+        return []
+    col_count = max(len(r) for r in rows)
+    normalized_rows = [r + [""] * (col_count - len(r)) for r in rows]
+
+    out = [f"| {' | '.join(normalized_rows[0])} |"]
+    if len(normalized_rows) == 1 or not all(
+        re.match(r"^:?-{2,}:?$", c.strip()) for c in normalized_rows[1] if c.strip()
+    ):
+        out.append("| " + " | ".join(":---" for _ in range(col_count)) + " |")
+    for row in normalized_rows[1:]:
+        out.append(f"| {' | '.join(row)} |")
+    return out
+
+
+def docx_to_markdown(data: bytes) -> str:
+    """Convert a Word .docx payload into canonical Markdown using 100% Python stdlib."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except zipfile.BadZipFile as exc:
+        raise GuardError("ERR_INVALID_DOCX", f"Invalid .docx ZIP container: {exc}") from exc
+
+    with zf:
+        style_map = _build_style_heading_map(zf)
+        doc_root = _read_zip_xml_bounded(zf, "word/document.xml")
+
+    body = doc_root.find(f"{W_TAG}body")
+    if body is None:
+        raise GuardError("ERR_INVALID_DOCX", "word/document.xml is missing <w:body>.")
+
+    lines: list[str] = []
+    for child in body:
+        if child.tag == f"{W_TAG}p":
+            heading_lvl = _paragraph_heading_level(child, style_map)
+            list_lvl = _paragraph_list_level(child)
+            segs = _collect_paragraph_segments(child)
+            text = _render_segments_to_text(segs, preserve_inline_md=(heading_lvl is None))
+            text = text.rstrip()
+
+            if not text.strip():
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+
+            if heading_lvl is not None:
+                clean_h = text.strip()
+                if not MD_HEADING_RE.match(clean_h):
+                    clean_h = f"{'#' * heading_lvl} {clean_h}"
+                if lines and lines[-1] != "":
+                    lines.append("")
+                lines.append(clean_h)
+                lines.append("")
+                continue
+
+            # Check blockquote style
+            ppr = child.find(f"{W_TAG}pPr")
+            pstyle_id = ""
+            if ppr is not None:
+                ps = ppr.find(f"{W_TAG}pStyle")
+                if ps is not None:
+                    pstyle_id = ps.attrib.get(f"{W_TAG}val", "").lower()
+
+            clean_line = _normalize_checkbox_glyphs(text.strip())
+            if pstyle_id in {"blockquote", "quote"} and not clean_line.startswith(">"):
+                clean_line = f"> {clean_line}"
+            elif list_lvl is not None and not re.match(r"^([-*]|\d+\.)\s+", clean_line):
+                indent = "  " * min(list_lvl, 3)
+                clean_line = f"{indent}- {clean_line}"
+            else:
+                # Preserve leading spaces on indented markdown bullets
+                leading = text[: len(text) - len(text.lstrip(" "))]
+                clean_line = leading + clean_line
+
+            lines.append(clean_line)
+
+        elif child.tag == f"{W_TAG}tbl":
+            tbl_lines = _extract_table_markdown(child)
+            if tbl_lines:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                lines.extend(tbl_lines)
+                lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _xml_runs_for_inline_md(text: str, *, bold_all: bool = False) -> str:
+    """Render plain text with **bold** and `code` tokens into OOXML <w:r> elements."""
+    if bold_all:
+        escaped = xml_escape(text)
+        return (
+            f'<w:r><w:rPr><w:b/></w:rPr>'
+            f'<w:t xml:space="preserve">{escaped}</w:t></w:r>'
+        )
+
+    parts = MD_INLINE_TOKEN_RE.split(text)
+    runs: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            inner = xml_escape(part[2:-2])
+            runs.append(
+                f'<w:r><w:rPr><w:b/></w:rPr>'
+                f'<w:t xml:space="preserve">{inner}</w:t></w:r>'
+            )
+        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+            inner = xml_escape(part[1:-1])
+            runs.append(
+                '<w:r><w:rPr>'
+                '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Leelawadee UI"/>'
+                '<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>'
+                f'</w:rPr><w:t xml:space="preserve">{inner}</w:t></w:r>'
+            )
+        else:
+            inner = xml_escape(part)
+            runs.append(f'<w:r><w:t xml:space="preserve">{inner}</w:t></w:r>')
+    return "".join(runs) or '<w:r><w:t xml:space="preserve"></w:t></w:r>'
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in stripped:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _is_md_table_separator(line: str) -> bool:
+    cells = _split_md_table_row(line)
+    return bool(cells) and all(bool(re.match(r"^:?-{2,}:?$", c.strip())) for c in cells)
+
+
+def _render_word_table_xml(table_lines: list[str]) -> str:
+    parsed_rows: list[list[str]] = []
+    for idx, line in enumerate(table_lines):
+        if idx == 1 and _is_md_table_separator(line):
+            continue
+        parsed_rows.append(_split_md_table_row(line))
+    if not parsed_rows:
+        return ""
+    col_count = max(len(r) for r in parsed_rows)
+    col_width = max(1200, int(9360 / max(col_count, 1)))
+
+    grid_cols = "".join(f'<w:gridCol w:w="{col_width}"/>' for _ in range(col_count))
+    tr_xml: list[str] = []
+    for r_idx, row in enumerate(parsed_rows):
+        padded = row + [""] * (col_count - len(row))
+        is_header = r_idx == 0
+        tcs: list[str] = []
+        for cell in padded:
+            shd = '<w:shd w:val="clear" w:color="auto" w:fill="E8EEF5"/>' if is_header else ""
+            runs = _xml_runs_for_inline_md(cell, bold_all=is_header)
+            tcs.append(
+                "<w:tc>"
+                f'<w:tcPr><w:tcW w:w="{col_width}" w:type="dxa"/>{shd}'
+                '<w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/>'
+                '<w:left w:w="110" w:type="dxa"/><w:right w:w="110" w:type="dxa"/></w:tcMar>'
+                "</w:tcPr>"
+                f"<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"20\"/></w:pPr>{runs}</w:p>"
+                "</w:tc>"
+            )
+        hdr_tag = "<w:trPr><w:tblHeader/></w:trPr>" if is_header else ""
+        tr_xml.append(f"<w:tr>{hdr_tag}{''.join(tcs)}</w:tr>")
+
+    return (
+        "<w:tbl>"
+        "<w:tblPr>"
+        '<w:tblW w:w="9360" w:type="dxa"/>'
+        "<w:tblBorders>"
+        '<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        "</w:tblBorders>"
+        "</w:tblPr>"
+        f"<w:tblGrid>{grid_cols}</w:tblGrid>"
+        f"{''.join(tr_xml)}"
+        "</w:tbl>"
+    )
+
+
+def markdown_to_docx(md_text: str) -> bytes:
+    """Render LIVING_CONTEXT Markdown into a valid, clean OOXML .docx using 100% Python stdlib."""
+    lines = _normalize_newlines(md_text).splitlines()
+    body_blocks: list[str] = []
+    idx = 0
+
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+
+        if not stripped:
+            idx += 1
+            continue
+
+        if stripped == "---":
+            body_blocks.append(
+                "<w:p><w:pPr>"
+                '<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="CBD5E1"/></w:pBdr>'
+                '<w:spacing w:before="80" w:after="120"/>'
+                "</w:pPr></w:p>"
+            )
+            idx += 1
+            continue
+
+        # Markdown pipe table block
+        if stripped.startswith("|") and stripped.endswith("|"):
+            tbl_lines: list[str] = []
+            while idx < len(lines):
+                s = lines[idx].strip()
+                if s.startswith("|") and s.endswith("|"):
+                    tbl_lines.append(lines[idx])
+                    idx += 1
+                else:
+                    break
+            tbl_xml = _render_word_table_xml(tbl_lines)
+            if tbl_xml:
+                body_blocks.append(tbl_xml)
+            continue
+
+        # Headings (# .. ######)
+        hm = MD_HEADING_RE.match(stripped)
+        if hm:
+            lvl = min(len(hm.group(1)), 3)
+            style_id = f"Heading{lvl}"
+            runs = _xml_runs_for_inline_md(hm.group(2).strip(), bold_all=False)
+            body_blocks.append(
+                f'<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr>{runs}</w:p>'
+            )
+            idx += 1
+            continue
+
+        # Blockquote (> ...)
+        if stripped.startswith(">"):
+            q_text = stripped.lstrip(">").strip()
+            runs = _xml_runs_for_inline_md(q_text)
+            body_blocks.append(
+                '<w:p><w:pPr><w:pStyle w:val="BlockQuote"/></w:pPr>' f"{runs}</w:p>"
+            )
+            idx += 1
+            continue
+
+        # Bullet or indented bullet
+        bm = re.match(r"^(\s*)([-*]\s+.*)$", line)
+        if bm:
+            indent_spaces = len(bm.group(1))
+            indent_twips = 240 + min(indent_spaces // 2, 3) * 300
+            runs = _xml_runs_for_inline_md(line.rstrip())
+            body_blocks.append(
+                "<w:p><w:pPr>"
+                f'<w:ind w:left="{indent_twips}"/>'
+                '<w:spacing w:before="20" w:after="40"/>'
+                f"</w:pPr>{runs}</w:p>"
+            )
+            idx += 1
+            continue
+
+        # Normal paragraph
+        runs = _xml_runs_for_inline_md(line.rstrip())
+        body_blocks.append(
+            '<w:p><w:pPr><w:spacing w:before="40" w:after="60"/></w:pPr>' f"{runs}</w:p>"
+        )
+        idx += 1
+
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:document xmlns:w="{W_NS}">'
+        "<w:body>"
+        f"{''.join(body_blocks)}"
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+        '<w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" '
+        'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
+        "</w:body></w:document>"
+    )
+
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:styles xmlns:w="{W_NS}">'
+        "<w:docDefaults><w:rPrDefault><w:rPr>"
+        '<w:rFonts w:ascii="Leelawadee UI" w:hAnsi="Leelawadee UI" w:cs="Leelawadee UI"/>'
+        '<w:sz w:val="21"/><w:szCs w:val="21"/><w:color w:val="1E293B"/>'
+        "</w:rPr></w:rPrDefault></w:docDefaults>"
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+        '<w:name w:val="Normal"/>'
+        '<w:pPr><w:spacing w:after="60" w:line="276" w:lineRule="auto"/></w:pPr>'
+        "</w:style>"
+        '<w:style w:type="paragraph" w:styleId="Heading1">'
+        '<w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>'
+        '<w:pPr><w:keepNext/><w:spacing w:before="120" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr>'
+        '<w:rPr><w:b/><w:color w:val="0F172A"/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>'
+        "</w:style>"
+        '<w:style w:type="paragraph" w:styleId="Heading2">'
+        '<w:name w:val="heading 2"/><w:basedOn w:val="Normal"/>'
+        '<w:pPr><w:keepNext/><w:spacing w:before="200" w:after="80"/><w:outlineLvl w:val="1"/></w:pPr>'
+        '<w:rPr><w:b/><w:color w:val="1E3A5F"/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr>'
+        "</w:style>"
+        '<w:style w:type="paragraph" w:styleId="Heading3">'
+        '<w:name w:val="heading 3"/><w:basedOn w:val="Normal"/>'
+        '<w:pPr><w:keepNext/><w:spacing w:before="140" w:after="60"/><w:outlineLvl w:val="2"/></w:pPr>'
+        '<w:rPr><w:b/><w:color w:val="334155"/><w:sz w:val="23"/><w:szCs w:val="23"/></w:rPr>'
+        "</w:style>"
+        '<w:style w:type="paragraph" w:styleId="BlockQuote">'
+        '<w:name w:val="Quote"/><w:basedOn w:val="Normal"/>'
+        '<w:pPr><w:ind w:left="360"/>'
+        '<w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="D97706"/></w:pBdr>'
+        '<w:shd w:val="clear" w:color="auto" w:fill="FAF9F5"/>'
+        '<w:spacing w:before="60" w:after="60"/></w:pPr>'
+        "</w:style>"
+        "</w:styles>"
+    )
+
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        "</Types>"
+    )
+
+    root_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+
+    doc_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+        "</Relationships>"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in (
+            ("[Content_Types].xml", content_types_xml),
+            ("_rels/.rels", root_rels_xml),
+            ("word/_rels/document.xml.rels", doc_rels_xml),
+            ("word/styles.xml", styles_xml),
+            ("word/document.xml", document_xml),
+        ):
+            info = zipfile.ZipInfo(filename=name, date_time=DOCX_FIXED_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, content.encode("utf-8"))
+    return buf.getvalue()
+
+
+def load_document_text(path: Path) -> tuple[str, str]:
+    """Load LIVING_CONTEXT from .docx, .txt, or .md. Returns (markdown_text, format_tag)."""
+    raw_bytes = path.read_bytes()
+    if path.suffix.lower() == ".docx" or is_docx_bytes(raw_bytes):
+        return docx_to_markdown(raw_bytes), "docx"
+    try:
+        return raw_bytes.decode("utf-8"), path.suffix.lower().lstrip(".") or "text"
+    except UnicodeDecodeError as exc:
+        raise GuardError("ERR_INVALID_ENCODING", f"Could not decode '{path}' as UTF-8: {exc}") from exc
+
+
+def save_document_text(path: Path, md_text: str) -> str:
+    """Write LIVING_CONTEXT to .docx, .txt, or .md based on target suffix. Returns output format."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".docx":
+        path.write_bytes(markdown_to_docx(md_text))
+        return "docx"
+    path.write_text(md_text, encoding="utf-8")
+    return path.suffix.lower().lstrip(".") or "text"
+
+
+# ---------------------------------------------------------------------------
+# Core Document Parser & Deterministic Guard Engine
+# ---------------------------------------------------------------------------
+
+
 def _unwrap_outer_fence(text: str) -> tuple[str, bool]:
     stripped = text.strip()
     lines = stripped.split("\n")
@@ -79,7 +781,7 @@ def _unwrap_outer_fence(text: str) -> tuple[str, bool]:
 
 
 def parse_document(raw_text: str) -> ParsedDocument:
-    """Parse LIVING_CONTEXT.md into indexed Section 0..4 spans."""
+    """Parse LIVING_CONTEXT Markdown into indexed Section 0..4 spans."""
     norm = _normalize_newlines(raw_text)
     work_text, wrapped = _unwrap_outer_fence(norm)
 
@@ -124,10 +826,6 @@ def parse_document(raw_text: str) -> ParsedDocument:
         duplicate_sections=duplicates,
         missing_sections=missing,
     )
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _parse_iso_date(date_str: str) -> dt.date | None:
@@ -231,6 +929,7 @@ def audit_document(
     today: dt.date,
     max_lines: int = 250,
     max_chars: int = 18000,
+    input_format: str = "md",
 ) -> dict[str, Any]:
     """Run deterministic audit across structure, lifecycle, bloat, and ratchet state."""
     parsed = parse_document(raw_text)
@@ -365,6 +1064,7 @@ def audit_document(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "input_format": input_format,
         "today": today.isoformat(),
         "structure": {
             "valid": structure_valid,
@@ -552,7 +1252,11 @@ def validate_diff(old_text: str, new_text: str, today: dt.date) -> dict[str, Any
     section_2_unchanged = bool(old_s2) and (old_s2 == new_s2)
 
     expiry = new_audit["working_memory"]["checkpoint_expiration"]
-    expiry_valid = expiry is not None and _parse_iso_date(expiry) is not None and not new_audit["working_memory"]["expired"]
+    expiry_valid = (
+        expiry is not None
+        and _parse_iso_date(expiry) is not None
+        and not new_audit["working_memory"]["expired"]
+    )
 
     failures: list[str] = []
     if not section_1_unchanged:
@@ -562,7 +1266,9 @@ def validate_diff(old_text: str, new_text: str, today: dt.date) -> dict[str, Any
             f"ERR_STRUCTURE_CORRUPTED: missing={new_audit['structure']['missing_sections']} duplicate={new_audit['structure']['duplicate_sections']}"
         )
     if not expiry_valid:
-        failures.append("ERR_INVALID_OR_EXPIRED_EXPIRY: Section 3 Checkpoint Expiration missing, invalid, or already expired.")
+        failures.append(
+            "ERR_INVALID_OR_EXPIRED_EXPIRY: Section 3 Checkpoint Expiration missing, invalid, or already expired."
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -593,7 +1299,7 @@ def apply_close(
     ratchet_strike3: list[str] | None = None,
     guide_proposals: list[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Produce updated LIVING_CONTEXT.md modifying ONLY Sections 3 & 4, with hard Section-1 lock."""
+    """Produce updated LIVING_CONTEXT modifying ONLY Sections 3 & 4, with hard Section-1 lock."""
     parsed = parse_document(old_text)
     if parsed.missing_sections or parsed.duplicate_sections or parsed.section_order != list(REQUIRED_SECTIONS):
         raise GuardError(
@@ -604,7 +1310,7 @@ def apply_close(
     sec3 = parsed.sections["3"]
     sec4 = parsed.sections["4"]
 
-    # Byte-for-byte preservation of everything prior to Section 3 (Header + Sec 0 + Sec 1 + Sec 2).
+    # Preserve Header + Section 0 + Section 1 + Section 2 verbatim
     immutable_prefix = parsed.normalized_text[: sec3.start_idx]
 
     if working_memory_body is not None:
@@ -682,7 +1388,7 @@ def init_document(
     invariants: list[str] | None = None,
     mission: str | None = None,
 ) -> str:
-    """Render a clean starter LIVING_CONTEXT.md with concrete lifecycle dates."""
+    """Render a clean starter LIVING_CONTEXT document with concrete lifecycle dates."""
     for label, val in (
         ("--owner", owner),
         ("--domain", domain),
@@ -717,7 +1423,7 @@ def init_document(
             f"- `{today_str}` **ต้อง [ระบุมาตรฐานบังคับ]:** เช่น ใช้หน่วยวัดและนิยามคำศัพท์ตามแหล่งอ้างอิงของทีมเสมอ"
         )
 
-    return f"""# LIVING_CONTEXT.md — ความทรงจำร่วมและกติกาการทำงาน (Human-AI Symbiosis)
+    return f"""# LIVING_CONTEXT — ความทรงจำร่วมและกติกาการทำงาน (Human-AI Symbiosis)
 
 > **กฎเหล็กของการใช้งานไฟล์นี้:**
 > 1. AI ต้องอ่านไฟล์นี้ก่อนเริ่มตอบคำถามหรือวางแผนทุกครั้ง หากคำสั่งในแชตขัดแย้งกับไฟล์นี้ ให้ยึดกติกาในไฟล์นี้เป็นหลักและแจ้งเตือนมนุษย์ทันที
@@ -779,7 +1485,7 @@ def init_document(
 - **ภารกิจปัจจุบัน:** {mission_val}
 - **สมมติฐานเบื้องต้นของมนุษย์ (Human Framing):** (บันทึกสิ่งที่คิดไว้ก่อนให้ AI ช่วยวิเคราะห์)
 - **สิ่งที่ทำสำเร็จแล้ว (Completed Steps):**
-  - [x] สร้างไฟล์ LIVING_CONTEXT.md ฉบับเริ่มต้น ({today_str})
+  - [x] สร้างไฟล์ LIVING_CONTEXT ฉบับเริ่มต้น ({today_str})
 - **สิ่งที่ค้างอยู่ / จุดติดขัด (Open Blockers):**
   - [ ] ระบุคำถามหรือข้อมูลหน้างานที่ต้องเช็กในกะแรก
 - **วันหมดอายุของสมุดเวรชุดนี้ (Checkpoint Expiration):** `{expiry_str}` *(เมื่อจบงานหรือเลยกำหนด ให้สรุปบทเรียนลงส่วนที่ 4 แล้วล้างข้อความในส่วนที่ 3 ทิ้งทันที)*
@@ -807,7 +1513,7 @@ def init_document(
 
 def _format_audit_markdown(result: dict[str, Any]) -> str:
     lines = [
-        f"## Living Context Audit ({result['today']})",
+        f"## Living Context Audit ({result['today']} · `{result['input_format']}`)",
         f"- **Structure Valid:** `{result['structure']['valid']}`",
         f"- **Section 1 GUIDES SHA-256:** `{result['locks']['section_1_sha256']}`",
         f"- **Mission:** {result['working_memory']['mission'] or '(unspecified)'}",
@@ -827,20 +1533,20 @@ def _format_audit_markdown(result: dict[str, Any]) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="living_context_guard.py",
-        description="Deterministic Tier-B Guard for LIVING_CONTEXT.md (Python 3.11+ stdlib only).",
+        description="Deterministic Tier-B Guard for LIVING_CONTEXT (.docx / .txt / .md) — Python 3.11+ stdlib only.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_audit = sub.add_parser("audit", help="Audit a LIVING_CONTEXT.md file.")
-    p_audit.add_argument("file", type=Path, help="Path to LIVING_CONTEXT.md")
+    p_audit = sub.add_parser("audit", help="Audit a LIVING_CONTEXT file (.docx, .txt, or .md).")
+    p_audit.add_argument("file", type=Path, help="Path to LIVING_CONTEXT (.docx/.txt/.md)")
     p_audit.add_argument("--today", help="Override current date (YYYY-MM-DD)")
     p_audit.add_argument("--max-lines", type=int, default=250, help="Line budget threshold")
     p_audit.add_argument("--max-chars", type=int, default=18000, help="Char budget threshold")
     p_audit.add_argument("--format", choices=("json", "md"), default="json")
 
     p_close = sub.add_parser("apply-close", help="Update Sections 3 & 4 while locking Section 1.")
-    p_close.add_argument("file", type=Path, help="Path to existing LIVING_CONTEXT.md")
-    p_close.add_argument("--working-memory-file", type=Path, help="Markdown file with replacement Section 3 body")
+    p_close.add_argument("file", type=Path, help="Path to existing LIVING_CONTEXT (.docx/.txt/.md)")
+    p_close.add_argument("--working-memory-file", type=Path, help="Text/Markdown file with replacement Section 3 body")
     p_close.add_argument("--mission", help="Current mission for Section 3")
     p_close.add_argument("--framing", help="Human framing note for Section 3")
     p_close.add_argument("--completed", action="append", default=[], help="Completed step (repeatable)")
@@ -855,16 +1561,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--ratchet-strike3", action="append", default=[], help="Strike-3 escalation item for Section 4.2")
     p_close.add_argument("--guide-proposal", action="append", default=[], help="Proposed rule for Section 1 (isolated; never auto-written)")
     p_close.add_argument("--today", help="Override current date (YYYY-MM-DD)")
-    p_close.add_argument("--out", type=Path, required=True, help="Output path for updated file")
+    p_close.add_argument("--out", type=Path, required=True, help="Output path (.docx recommended for Copilot 365, or .txt/.md)")
     p_close.add_argument("--format", choices=("json", "md"), default="json")
 
     p_diff = sub.add_parser("validate-diff", help="Verify Section 1 immutability and structural integrity between two files.")
-    p_diff.add_argument("old_file", type=Path, help="Original LIVING_CONTEXT.md")
-    p_diff.add_argument("new_file", type=Path, help="Updated LIVING_CONTEXT.md")
+    p_diff.add_argument("old_file", type=Path, help="Original LIVING_CONTEXT (.docx/.txt/.md)")
+    p_diff.add_argument("new_file", type=Path, help="Updated LIVING_CONTEXT (.docx/.txt/.md)")
     p_diff.add_argument("--today", help="Override current date (YYYY-MM-DD)")
     p_diff.add_argument("--format", choices=("json", "md"), default="json")
 
-    p_init = sub.add_parser("init", help="Generate a clean starter LIVING_CONTEXT.md.")
+    p_init = sub.add_parser("init", help="Generate a clean starter LIVING_CONTEXT (.docx/.txt/.md).")
     p_init.add_argument("--owner", required=True, help="Context Owner name/role")
     p_init.add_argument("--domain", required=True, help="Domain / Scope")
     p_init.add_argument("--peer", help="Peer Validator")
@@ -873,8 +1579,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--invariant", action="append", default=[], help="Operational invariant (repeatable)")
     p_init.add_argument("--mission", help="Optional first mission")
     p_init.add_argument("--today", help="Override current date (YYYY-MM-DD)")
-    p_init.add_argument("--out", type=Path, required=True, help="Output file path")
+    p_init.add_argument("--out", type=Path, required=True, help="Output file path (.docx/.txt/.md)")
     p_init.add_argument("--format", choices=("json", "md"), default="json")
+
+    p_conv = sub.add_parser("convert", help="Convert LIVING_CONTEXT cleanly between .docx, .txt, and .md.")
+    p_conv.add_argument("src", type=Path, help="Source LIVING_CONTEXT (.docx/.txt/.md)")
+    p_conv.add_argument("--out", type=Path, required=True, help="Destination path (.docx/.txt/.md)")
+    p_conv.add_argument("--today", help="Override current date (YYYY-MM-DD)")
+    p_conv.add_argument("--format", choices=("json", "md"), default="json")
 
     return parser
 
@@ -915,8 +1627,14 @@ def main(argv: list[str] | None = None) -> int:
         today = _resolve_today(getattr(args, "today", None))
 
         if args.command == "audit":
-            text = args.file.read_text(encoding="utf-8")
-            result = audit_document(text, today=today, max_lines=args.max_lines, max_chars=args.max_chars)
+            text, fmt = load_document_text(args.file)
+            result = audit_document(
+                text,
+                today=today,
+                max_lines=args.max_lines,
+                max_chars=args.max_chars,
+                input_format=fmt,
+            )
             if args.format == "md":
                 print(_format_audit_markdown(result))
             else:
@@ -924,7 +1642,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result["structure"]["valid"] else 2
 
         if args.command == "apply-close":
-            old_text = args.file.read_text(encoding="utf-8")
+            old_text, in_fmt = load_document_text(args.file)
             wm_body = args.working_memory_file.read_text(encoding="utf-8") if args.working_memory_file else None
             outcome_rows = _load_outcome_rows(args, today)
             updated_text, report = apply_close(
@@ -941,11 +1659,26 @@ def main(argv: list[str] | None = None) -> int:
                 ratchet_strike3=args.ratchet_strike3,
                 guide_proposals=args.guide_proposal,
             )
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(updated_text, encoding="utf-8")
+            out_fmt = save_document_text(args.out, updated_text)
+
+            # Full round-trip post-write verification (crucial for .docx serialization)
+            reloaded_text, _ = load_document_text(args.out)
+            roundtrip_diff = validate_diff(old_text, reloaded_text, today=today)
+            if not roundtrip_diff["section_1_unchanged"] or not roundtrip_diff["all_required_sections_intact"]:
+                args.out.unlink(missing_ok=True)
+                raise GuardError(
+                    "ERR_ROUNDTRIP_VERIFICATION_FAILED",
+                    f"Output failed post-write round-trip check: {roundtrip_diff['failures']}",
+                )
+
+            report["input_format"] = in_fmt
+            report["output_format"] = out_fmt
             report["output_file"] = str(args.out)
+            report["diff_validation"] = roundtrip_diff
+            report["section_1_lock"]["sha256"] = roundtrip_diff["new_section_1_sha256"]
+
             if args.format == "md":
-                print(f"## Shift Close Ready: `{args.out}`\n- Section 1 SHA-256 locked: `{report['section_1_lock']['sha256']}`")
+                print(f"## Shift Close Ready: `{args.out}` (`{out_fmt}`)\n- Section 1 SHA-256 locked: `{report['section_1_lock']['sha256']}`")
                 if report["pending_guide_proposals"]:
                     print("\n### ข้อเสนอแก้ไข 1. GUIDES (รอ Owner อนุมัติเอง)")
                     for p in report["pending_guide_proposals"]:
@@ -956,12 +1689,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "validate-diff":
-            old_text = args.old_file.read_text(encoding="utf-8")
-            new_text = args.new_file.read_text(encoding="utf-8")
+            old_text, old_fmt = load_document_text(args.old_file)
+            new_text, new_fmt = load_document_text(args.new_file)
             result = validate_diff(old_text, new_text, today=today)
+            result["old_format"] = old_fmt
+            result["new_format"] = new_fmt
             if args.format == "md":
                 status = "PASS" if result["passed"] else "FAIL"
-                print(f"## Diff Validation: {status}\n- Section 1 unchanged: `{result['section_1_unchanged']}`\n- Expiry: `{result['working_memory_expiry']}`")
+                print(
+                    f"## Diff Validation: {status}\n"
+                    f"- Formats: `{old_fmt}` -> `{new_fmt}`\n"
+                    f"- Section 1 unchanged: `{result['section_1_unchanged']}`\n"
+                    f"- Expiry: `{result['working_memory_expiry']}`"
+                )
             else:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["passed"] else 1
@@ -977,19 +1717,50 @@ def main(argv: list[str] | None = None) -> int:
                 invariants=args.invariant,
                 mission=args.mission,
             )
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(doc, encoding="utf-8")
-            audit_res = audit_document(doc, today=today)
+            out_fmt = save_document_text(args.out, doc)
+            reloaded_text, _ = load_document_text(args.out)
+            audit_res = audit_document(reloaded_text, today=today, input_format=out_fmt)
+            if not audit_res["structure"]["valid"]:
+                args.out.unlink(missing_ok=True)
+                raise GuardError("ERR_INIT_ROUNDTRIP_FAILED", "Generated file failed post-write audit.")
             payload = {
                 "schema_version": SCHEMA_VERSION,
                 "status": "INITIALIZED",
+                "output_format": out_fmt,
                 "output_file": str(args.out),
                 "section_1_sha256": audit_res["locks"]["section_1_sha256"],
                 "monthly_weeding_date": audit_res["lifecycle"]["monthly_weeding_date"],
                 "checkpoint_expiration": audit_res["working_memory"]["checkpoint_expiration"],
             }
             if args.format == "md":
-                print(f"## Initialized `{args.out}`\n- Weeding: `{payload['monthly_weeding_date']}`\n- Expiry: `{payload['checkpoint_expiration']}`")
+                print(
+                    f"## Initialized `{args.out}` (`{out_fmt}`)\n"
+                    f"- Weeding: `{payload['monthly_weeding_date']}`\n"
+                    f"- Expiry: `{payload['checkpoint_expiration']}`"
+                )
+            else:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "convert":
+            src_text, src_fmt = load_document_text(args.src)
+            out_fmt = save_document_text(args.out, src_text)
+            reloaded_text, _ = load_document_text(args.out)
+            diff = validate_diff(src_text, reloaded_text, today=today)
+            if not diff["section_1_unchanged"] or not diff["all_required_sections_intact"]:
+                args.out.unlink(missing_ok=True)
+                raise GuardError("ERR_CONVERT_VERIFICATION_FAILED", f"Converted file failed verification: {diff['failures']}")
+            payload = {
+                "schema_version": SCHEMA_VERSION,
+                "status": "CONVERTED",
+                "source_format": src_fmt,
+                "output_format": out_fmt,
+                "output_file": str(args.out),
+                "section_1_sha256": diff["new_section_1_sha256"],
+                "section_1_unchanged": diff["section_1_unchanged"],
+            }
+            if args.format == "md":
+                print(f"## Converted `{args.src}` (`{src_fmt}`) -> `{args.out}` (`{out_fmt}`)")
             else:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0

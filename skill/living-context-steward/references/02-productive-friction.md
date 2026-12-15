@@ -18,7 +18,7 @@ Load this file ONLY when evaluating a plan/decision, when the user asks to chall
 
 3. **Context Rot Guardrail (`ตัดจบก่อนแชตบวม`):**
    - Watch for long multi-topic threads, repeated corrections, or completion of a distinct sub-task.
-   - Proactively recommend: *"งานย่อยนี้จบแล้ว (หรือแชตเริ่มยาว) — แนะนำให้ทำจังหวะปิดกะเพื่ออัปเดต `LIVING_CONTEXT.md` แล้วเปิดแชตใหม่เพื่อกัน Context Rot ครับ"*
+   - Proactively recommend: *"งานย่อยนี้จบแล้ว (หรือแชตเริ่มยาว) — แนะนำให้ทำจังหวะปิดกะเพื่ออัปเดต `LIVING_CONTEXT.docx` แล้วเปิดแชตใหม่เพื่อกัน Context Rot ครับ"*
 
 ## Sovereign Boundary Check
 

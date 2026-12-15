@@ -33,6 +33,10 @@
       "license": "CC-BY-SA-4.0"
     },
     {
+      "path": "docs/assets/symbiotic-workflow-playbook.png",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
       "path": "instructions/copilot_basic_instructions.txt",
       "license": "AGPL-3.0-only"
     },

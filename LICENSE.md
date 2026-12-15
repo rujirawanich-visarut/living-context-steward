@@ -4,7 +4,7 @@
 This repository implements the author's selected split-licensing direction matching [FDE-Companion-AI](https://github.com/rujirawanich-visarut/FDE-Companion-AI) and [polymath-cartographer](https://github.com/rujirawanich-visarut/polymath-cartographer).
 
 - Original skill contracts, thin router instructions, operational references, Python guard script, release builder, and automated tests: **GNU Affero General Public License, version 3 only (`AGPL-3.0-only`)**. See [the full text](LICENSES/AGPL-3.0-only.txt).
-- Explanatory documentation, starter template, deployment guide, and license inventory: **Creative Commons Attribution-ShareAlike 4.0 International (`CC-BY-SA-4.0`)**. See [the full text](LICENSES/CC-BY-SA-4.0.txt).
+- Explanatory documentation, visuals, starter templates, deployment guide, and license inventory: **Creative Commons Attribution-ShareAlike 4.0 International (`CC-BY-SA-4.0`)**. See [the full text](LICENSES/CC-BY-SA-4.0.txt).
 
 [license-map.json](license-map.json) identifies repository files and their license treatment. License texts in `LICENSES/` are reproduced verbatim as license texts, not relicensed as project documentation.
 

@@ -3,9 +3,21 @@
 
 **Portable Living Context Plugin for Microsoft 365 Copilot Basic** — *Thin Instructions (`<= 1,500` chars) + 1 JIT Skill Pack (`living-context-steward-0.2.0-copilot.zip`) + 100% Python Stdlib Native `.docx` Guard (also supporting `.txt` and `.md`).*
 
-Turn any stateless Copilot 365 chat into a durable, human-owned **3-beat shared memory & productive friction loop** (`Shift Start → In-Session Friction → Shift Close`) using native Word **`LIVING_CONTEXT.docx`** files—no paid RAG, no Pay-As-You-Go Knowledge connectors, and zero pip dependencies.
+![Symbiotic Workflow Playbook — Living Context Steward](docs/assets/symbiotic-workflow-playbook.png)
+
+Turn any stateless Copilot 365 chat into a durable, human-owned **3-beat shared memory & productive friction loop** (`Shift Start → In-Session Friction → Shift Close`) using native Word **`LIVING_CONTEXT.docx`** files—combining **ephemeral Working Memory** (Section `3`) with **curated Long-Term Business Logic Memory** (Sections `0`, `1`, `4`), with no paid RAG, no Pay-As-You-Go Knowledge connectors, and zero pip dependencies.
 
 > **Why `v0.2.0 for Copilot 365`?** Live field testing showed Microsoft 365 Copilot rejects `.md` uploads. `v0.2.0` upgrades our single canonical guard engine (`living_context_guard.py`) with **pure-stdlib OOXML `.docx` reading and writing** (`zipfile` + `xml.etree.ElementTree`) while keeping full `.txt` and `.md` compatibility for Codex, Antigravity, and local CLI workflows.
+
+---
+
+## 🔓 Portable Memory & Anti-Vendor Lock-in
+
+Rather than trapping operational rules inside any single AI vendor's black-box memory cloud, **Living Context** separates **human-owned memory** from **model execution**:
+
+- **Swappable Memory Layer (100% Portable):** Both **Working Memory** (Section `3`) and **Curated Long-Term Business Logic** (`1. GUIDES`, `0. Superseded`, `4. CO-EVOLUTION LOG`) live in open, auditable files (`.docx` / `.md` / `.txt`) on your OneDrive, Git repo, or local disk—ready to move across **Microsoft 365 Copilot**, **ChatGPT**, **Claude**, **Codex**, **Antigravity**, or **local LLMs** without starting from zero.
+- **Zero-SDK Guard Engine:** `living_context_guard.py` uses **100% Python 3.11+ standard library** (`0` vendor SDKs, `0` proprietary RAG APIs) so verification rules travel intact with the file.
+- **Honest Scope:** The memory file and business logic are 100% portable out of the box; only the thin **host adapter shell** (e.g., Copilot 365 `.zip` + `.docx` vs. Codex/Antigravity `.agents/skills/` + `.md`) and individual model compliance nuances vary by host—which is why deterministic Tier-B checks remain mandatory.
 
 ---
 
